@@ -1,0 +1,261 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+name: SVM Replay checks
+on:
+  push:
+    branches-ignore: ['0.2.0']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      native:
+        description: Run the full five-target native candidate qualification
+        type: boolean
+        required: false
+        default: false
+      wsl_probe:
+        description: Probe hosted WSL2 availability only (not native qualification)
+        type: boolean
+        required: false
+        default: false
+      posix_only:
+        description: Requalify affected Linux/macOS targets; retain separate Windows evidence
+        type: boolean
+        required: false
+        default: false
+      linux_only:
+        description: Requalify Linux only; reuse separately qualified Mac/Windows artifacts
+        type: boolean
+        required: false
+        default: false
+      reuse_run:
+        description: Retained worker provenance (0.3.x prep defaults to run 47921792679)
+        type: string
+        required: false
+        default: ''
+      reuse_hosts:
+        description: Legacy input (0.3.x prep always builds all five coordinators)
+        type: choice
+        options: [macos, windows]
+        default: windows
+      refresh_coordinator:
+        description: Legacy input (0.3.x prep always rebuilds only the CLI by default)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  retained-native:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/0.3.1-prep' && !inputs.native && !inputs.wsl_probe
+    uses: ./.github/workflows/reuse-candidate.yml
+    with:
+      source_run: ${{ inputs.reuse_run || '47921792679' }}
+  portable-sdk:
+    if: github.event_name != 'workflow_dispatch' || (github.ref != 'refs/heads/release/0.3.1-prep' && !inputs.native && !inputs.wsl_probe && !inputs.reuse_run)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      SVM_REPLAY_BOUNDARY_BINARY: ${{ github.workspace }}/target/debug/svm-replay${{ contains(matrix.os, 'windows-') && '.exe' || '' }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.0'
+      - name: Pinned Rust for native boundary unit tests
+        run: rustup toolchain install 1.94.0 --profile minimal
+      - name: Build native boundary CLI
+        run: cargo +1.94.0 build --locked --jobs 2 -p svm-replay --bin svm-replay
+      - name: Repository layout
+        run: node --test tests/interfaces/layout/repository.test.mjs
+      - name: Native installer checks (offline)
+        run: node --test tests/interfaces/packaging/native-installer.test.mjs
+      - name: Install SDK dependencies
+        working-directory: src/bindings/typescript
+        run: npm ci --ignore-scripts
+      - name: SDK build and tests
+        working-directory: src/bindings/typescript
+        run: npm test
+      - name: Package contents
+        working-directory: src/bindings/typescript
+        run: npm pack --dry-run
+  offline-checks:
+    if: github.event_name != 'workflow_dispatch' || (github.ref != 'refs/heads/release/0.3.1-prep' && !inputs.native && !inputs.wsl_probe && !inputs.reuse_run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            src/bindings/typescript/package-lock.json
+            examples/package-lock.json
+            tests/package-lock.json
+      - name: Repository layout
+        run: |
+          node --test tests/interfaces/layout/repository.test.mjs
+          node --test tests/interfaces/packaging/clean_host.test.mjs tests/interfaces/packaging/benchmark.test.mjs
+      - name: Native dependencies and pinned Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev pkg-config
+          rustup toolchain install 1.94.0 --profile minimal --component rustfmt
+      - name: Rust checks
+        run: |
+          cargo +1.94.0 fmt --all --check
+          cargo +1.94.0 test --workspace --locked --jobs 2
+      - name: TypeScript binding and package
+        working-directory: src/bindings/typescript
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm pack
+      - name: Package and contributor safeguards
+        run: node --test tests/interfaces/packaging/*.test.mjs tests/interfaces/packaging/native-ci/scripts/process_identity.test.mjs
+      - name: Consumer examples
+        run: |
+          npm --prefix examples ci --ignore-scripts
+          npm --prefix examples test
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.3.11'
+      - name: Cross-component tests
+        run: |
+          npm --prefix tests ci --ignore-scripts
+          bun test ./tests/harness ./tests/historical ./tests/interfaces/layout/layout.test.ts
+
+  native-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.native && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        runner: >-
+          ${{ fromJSON(inputs.linux_only && '["ubuntu-22.04","ubuntu-22.04-arm"]' || inputs.posix_only &&
+          '["ubuntu-22.04","ubuntu-22.04-arm","macos-15"]' ||
+          '["ubuntu-22.04","ubuntu-22.04-arm","macos-15","windows-2025","windows-11-arm"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ startsWith(matrix.runner, 'windows-') && 240 || 180 }}
+    env:
+      SVM_REPLAY_VALIDATION_SOURCE: ${{ github.workspace }}
+      NATIVE_SCOPE: all
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.0'
+          architecture: ${{ (contains(matrix.runner, 'arm') || matrix.runner == 'macos-15') && 'arm64' || 'x64' }}
+      - name: Native Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+          architecture: ${{ (contains(matrix.runner, 'arm') || matrix.runner == 'macos-15') && 'arm64' || 'x64' }}
+      - name: Pinned native Rust
+        run: rustup toolchain install 1.94.0 --profile minimal
+      - name: Use Git Bash for the Windows shell-syntax test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitBin = 'C:\Program Files\Git\bin'
+          if (-not (Test-Path "$gitBin\bash.exe")) { throw 'Git Bash is required for completion syntax checks' }
+          Add-Content -Path $env:GITHUB_ENV -Value "SVM_REPLAY_TEST_BASH=$gitBin\bash.exe"
+      - name: Qualification harness checks
+        run: python -m unittest discover -s tests/interfaces/packaging/native-ci/scripts -p "test_*.py"
+      - name: Process identity harness checks
+        run: node --test tests/interfaces/packaging/native-ci/scripts/process_identity.test.mjs
+      - name: Fetch checksum-pinned public validation inputs
+        run: python tests/interfaces/packaging/native-ci/scripts/download_inputs.py
+      - name: Actual native execution, capture, debug, session and SDK qualification
+        run: python tests/interfaces/packaging/native-ci/scripts/native_matrix.py
+      - name: Final-layout archive and clean native installation
+        run: python tests/interfaces/packaging/native-ci/scripts/demo_qualification.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-diagnostics-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            tests/interfaces/packaging/native-ci/reports/*.log
+            tests/interfaces/packaging/native-ci/reports/*summary.json
+            tests/interfaces/packaging/native-ci/reports/*capture-gate.json
+            tests/interfaces/packaging/native-ci/reports/native-sessions/*.log
+            tests/interfaces/packaging/native-ci/reports/native-sessions/summary.json
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-candidate-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            tests/interfaces/packaging/native-ci/reports/installer-inputs/*
+            tests/interfaces/packaging/native-ci/reports/sdk-packed/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  wsl-consumer:
+    needs: native-candidate
+    if: always() && needs['native-candidate'].result != 'cancelled' && github.event_name == 'workflow_dispatch' && inputs.native && !github.event.repository.private
+    uses: ./.github/workflows/wsl-consumer.yml
+
+  wsl-probe:
+    if: github.event_name == 'workflow_dispatch' && inputs.wsl_probe && !inputs.native && !github.event.repository.private
+    uses: ./.github/workflows/wsl-consumer.yml
+    with:
+      probe: true
+
+  clean-consumer:
+    needs: native-candidate
+    if: always() && needs['native-candidate'].result != 'cancelled' && github.event_name == 'workflow_dispatch' && inputs.native && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        runner: >-
+          ${{ fromJSON(inputs.linux_only && '["ubuntu-24.04","ubuntu-24.04-arm"]' || inputs.posix_only &&
+          '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' ||
+          '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","windows-2025","windows-11-arm"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.0'
+          architecture: ${{ (contains(matrix.runner, 'arm') || matrix.runner == 'macos-15') && 'arm64' || 'x64' }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+          architecture: ${{ (contains(matrix.runner, 'arm') || matrix.runner == 'macos-15') && 'arm64' || 'x64' }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: native-candidate-${{ runner.os }}-${{ runner.arch }}
+          path: tests/interfaces/packaging/native-ci/downloads
+      - name: Create isolated reports
+        shell: python
+        run: |
+          from pathlib import Path
+          Path('tests/interfaces/packaging/native-ci/reports').mkdir()
+      - name: Clean native installation and packed SDK consumer
+        run: python tests/interfaces/packaging/native-ci/scripts/fresh_consumer.py . tests/interfaces/packaging/native-ci/downloads tests/interfaces/packaging/native-ci/reports
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: clean-consumer-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            tests/interfaces/packaging/native-ci/reports/*.log
+            tests/interfaces/packaging/native-ci/reports/*summary.json
+          retention-days: 1

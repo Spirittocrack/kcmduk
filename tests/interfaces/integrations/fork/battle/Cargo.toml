@@ -1,0 +1,21 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "battle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Battle-test program for historical forks (opt-in drivers only; never deployed to a network)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[[example]]
+name = "invoke_and_ok"
+path = "examples/invoke_and_ok.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+solana-program = "=2.3.0"
+
+# A standalone workspace: built with cargo-build-sbf, never part of the SVM Replay workspace.
+[workspace]
